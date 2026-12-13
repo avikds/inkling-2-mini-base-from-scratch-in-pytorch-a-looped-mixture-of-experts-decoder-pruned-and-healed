@@ -512,3 +512,66 @@ class Block(nn.Module):
 
         return h, chosen
 
+# Step 4 - MessageGate
+class MessageGate(nn.Module):
+    """
+    Learned gate controlling information flow between loop iterations.
+
+    The gate determines how much of the previous pass's message
+    should replace the current block's original input.
+
+    The gate is initialized to zero, ensuring that the initial
+    correction is exactly zero.
+
+    gain() = tanh(alpha)
+
+    forward(base, message) =
+        gain * (message - base)
+
+    Input:
+        base: Input tensor without loop communication.
+        message: Output from the previous loop iteration.
+
+    Returns:
+        Correction tensor with the same shape as base and message.
+    """
+
+    def __init__(self):
+        """Initialize the scalar gate parameter to zero."""
+        super().__init__()
+
+        # Learnable scalar parameter controlling the message strength.
+        # Starting at zero ensures that the gate is initially closed.
+        self.alpha = nn.Parameter(torch.zeros(()))
+
+    def gain(self):
+        """
+        Compute the gate gain using the hyperbolic tangent.
+
+        Returns:
+            torch.Tensor: Scalar gate value between -1 and 1.
+        """
+        return torch.tanh(self.alpha)
+
+    def forward(self, base, message):
+        """
+        Compute the correction contributed by the previous pass.
+
+        Args:
+            base (torch.Tensor): Original block input.
+            message (torch.Tensor): Middle-block output from the
+                previous loop iteration.
+
+        Returns:
+            torch.Tensor: Correction equal to
+                gain * (message - base).
+        """
+        # Calculate the current gate strength.
+        g = self.gain()
+
+        # Compute the message correction.
+        # When alpha = 0, g = 0 and the correction is exactly zero.
+        correction = g * (message - base)
+
+        return correction
+

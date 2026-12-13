@@ -23,6 +23,7 @@ python scaffold.py
 - [x] **1.** SparseMoE
 - [x] **2.** CausalAttention
 - [x] **3.** Block
+- [x] **4.** MessageGate
 
 ---
 

@@ -215,7 +215,7 @@
               
             </div>
           
-            <div class="part-reveal" style="opacity: 0.6">
+            <div class="part-reveal" style="opacity: 1">
               <h3 class="part-title">Part 2: The Loop</h3>
               <p class="part-description">Assemble the looped decoder: a prelude block that runs once, two middle blocks that run several times with the same weights, and a last block that runs once. Every pass starts from the prelude output, and later passes also read the previous pass&#39;s middle output, the message, through a gate that starts closed. Train the model on an N-hop lookup task, measure how far it can follow a chain at 1, 2, 3 and 5 passes, and compare looping the middle, looping the last blocks and not looping at equal training compute.</p>
               
