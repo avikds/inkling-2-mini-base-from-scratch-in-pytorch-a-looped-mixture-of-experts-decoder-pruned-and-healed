@@ -1705,3 +1705,70 @@ def prune_experts(model, usage, keep):
 
     return pruned, kept
 
+# Step 11 - distill_loss
+def distill_loss(student_logits, teacher_logits, temperature=1.0):
+    """
+    Calculate temperature-scaled KL divergence between teacher
+    and student next-token probability distributions.
+
+    The teacher provides fixed target distributions, so gradients
+    must not flow into teacher_logits.
+
+    Args:
+        student_logits (torch.Tensor): Student logits of shape (..., V).
+        teacher_logits (torch.Tensor): Teacher logits of shape (..., V).
+        temperature (float): Positive temperature for softening
+            probability distributions.
+
+    Returns:
+        torch.Tensor: Scalar distillation loss.
+
+    Formula:
+        L = T^2 * mean(KL(p || q))
+
+        p = softmax(teacher_logits / T)
+        q = softmax(student_logits / T)
+    """
+    if student_logits.shape != teacher_logits.shape:
+        raise ValueError(
+            "Student and teacher logits must have the same shape."
+        )
+
+    if temperature <= 0:
+        raise ValueError("temperature must be greater than zero.")
+
+    # Detach teacher logits to prevent gradient propagation.
+    teacher_logits = teacher_logits.detach()
+
+    # Calculate teacher log-probabilities.
+    teacher_log_probs = F.log_softmax(
+        teacher_logits / temperature,
+        dim=-1
+    )
+
+    # Calculate teacher probabilities.
+    teacher_probs = teacher_log_probs.exp()
+
+    # Calculate student log-probabilities.
+    student_log_probs = F.log_softmax(
+        student_logits / temperature,
+        dim=-1
+    )
+
+    # Calculate KL divergence:
+    # KL(p || q) = sum(p * (log(p) - log(q))).
+    #
+    # Computing the difference directly in log space ensures
+    # exactly zero divergence when student and teacher logits
+    # are identical.
+    kl_per_position = (
+        teacher_probs *
+        (teacher_log_probs - student_log_probs)
+    ).sum(dim=-1)
+
+    # Average over all positions.
+    mean_kl = kl_per_position.mean()
+
+    # Apply temperature-squared scaling.
+    return (temperature ** 2) * mean_kl
+
