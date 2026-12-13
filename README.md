@@ -25,6 +25,7 @@ python scaffold.py
 - [x] **3.** Block
 - [x] **4.** MessageGate
 - [x] **5.** LoopedDecoder
+- [x] **6.** train_lm
 
 ---
 

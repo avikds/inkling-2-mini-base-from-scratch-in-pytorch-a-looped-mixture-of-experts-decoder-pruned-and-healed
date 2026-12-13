@@ -895,3 +895,225 @@ class LoopedDecoder(nn.Module):
 
         return stored, applied
 
+# Step 6 - train_lm
+def lm_loss(logits, tokens, answer_pos=None, answer_weight=1.0):
+    """
+    Calculate the next-token language modeling loss.
+
+    The loss consists of:
+        1. Standard next-token cross-entropy over all sequence positions.
+        2. An optional additional weighted cross-entropy over answer tokens.
+
+    For a token at position p, its prediction is taken from logits at
+    position p - 1, since the model predicts the next token.
+
+    Args:
+        logits (torch.Tensor): Model predictions of shape (B, T, V),
+            where V is the vocabulary size.
+        tokens (torch.Tensor): Ground-truth token IDs of shape (B, T).
+        answer_pos (torch.Tensor or None): Optional long tensor of
+            shape (B, Q), containing the positions of answer tokens.
+        answer_weight (float): Weight assigned to the additional
+            answer-token loss.
+
+    Returns:
+        torch.Tensor: Scalar combined loss.
+    """
+    if logits.ndim != 3 or tokens.ndim != 2:
+        raise ValueError(
+            "logits must have shape (B, T, V) and tokens must "
+            "have shape (B, T)."
+        )
+
+    B, T, V = logits.shape
+
+    if tokens.shape != (B, T):
+        raise ValueError(
+            "The batch size and sequence length of logits and "
+            "tokens must match."
+        )
+
+    if T < 2:
+        raise ValueError(
+            "Sequence length must be at least 2 for next-token prediction."
+        )
+
+    # Ensure target tokens are on the same device as the model outputs.
+    tokens = tokens.to(device=logits.device, dtype=torch.long)
+
+    # ---------------------------------------------------------
+    # 1. Standard next-token prediction loss
+    # ---------------------------------------------------------
+
+    # Logits at position i predict the token at position i + 1.
+    predictions = logits[:, :-1, :]
+    targets = tokens[:, 1:]
+
+    # Flatten batch and sequence dimensions for cross-entropy.
+    base_loss = F.cross_entropy(
+        predictions.reshape(-1, V),
+        targets.reshape(-1)
+    )
+
+    # ---------------------------------------------------------
+    # 2. Additional answer-token loss
+    # ---------------------------------------------------------
+
+    if answer_pos is not None:
+
+        if answer_pos.ndim != 2 or answer_pos.shape[0] != B:
+            raise ValueError(
+                "answer_pos must have shape (B, Q)."
+            )
+
+        # Ensure answer positions are valid integer indices.
+        answer_pos = answer_pos.to(
+            device=logits.device,
+            dtype=torch.long
+        )
+
+        # Each answer position p must have a preceding prediction
+        # position p - 1 within the sequence.
+        if answer_pos.numel() > 0:
+            if torch.any(answer_pos < 1) or torch.any(answer_pos >= T):
+                raise ValueError(
+                    "Answer positions must be between 1 and T - 1."
+                )
+
+            # Gather the predictions immediately before each answer.
+            # Shape: (B, Q, V).
+            answer_logits = logits[
+                torch.arange(B, device=logits.device).unsqueeze(1),
+                answer_pos - 1
+            ]
+
+            # Gather the corresponding ground-truth answer tokens.
+            # Shape: (B, Q).
+            answer_targets = tokens.gather(
+                dim=1,
+                index=answer_pos
+            )
+
+            # Calculate cross-entropy over answer tokens only.
+            answer_loss = F.cross_entropy(
+                answer_logits.reshape(-1, V),
+                answer_targets.reshape(-1)
+            )
+
+            # Add the weighted answer loss to the base loss.
+            loss = base_loss + answer_weight * answer_loss
+
+        else:
+            # No answer positions were provided.
+            loss = base_loss
+
+    else:
+        # Without answer positions, use standard next-token loss.
+        loss = base_loss
+
+    return loss
+
+
+def train_lm(
+    model,
+    steps,
+    batch_size=64,
+    lr=2e-3,
+    answer_weight=1.0,
+    passes=None,
+    generator=None
+):
+    """
+    Train a language model on freshly generated N-hop lookup batches.
+
+    Training uses:
+        - Adam optimizer.
+        - Next-token language modeling loss.
+        - Additional weighting for answer-token predictions.
+        - An optional fixed number of loop passes.
+
+    Args:
+        model (nn.Module): The language model to train.
+        steps (int): Number of optimization steps.
+        batch_size (int): Number of examples per training batch.
+        lr (float): Adam learning rate.
+        answer_weight (float): Additional answer-token loss weight.
+        passes (int or None): Number of decoder loop iterations.
+            None uses the model's default pass count.
+        generator (torch.Generator or None): Optional random generator
+            used by lookup_batch for reproducible data generation.
+
+    Returns:
+        list[float]: Training losses, one Python float per step.
+    """
+    if not isinstance(steps, int) or isinstance(steps, bool) or steps < 0:
+        raise ValueError("steps must be a non-negative integer.")
+
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive.")
+
+    # Set the model to training mode.
+    model.train()
+
+    # Initialize the Adam optimizer.
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=lr
+    )
+
+    # Store one loss value per optimization step.
+    losses = []
+
+    # Determine the device on which the model parameters reside.
+    device = next(model.parameters()).device
+
+    # ---------------------------------------------------------
+    # Training loop
+    # ---------------------------------------------------------
+
+    for step in range(steps):
+
+        # 1. Generate a fresh batch of N-hop lookup examples.
+        #
+        # lookup_batch is provided by the project.
+        # It returns:
+        #   tokens:    input token sequences
+        #   answer_pos: positions of answer tokens
+        #   hops:       lookup depths for the generated examples
+        tokens, answer_pos, hops = lookup_batch(
+            batch_size,
+            generator
+        )
+
+        # Move input tokens to the model's device.
+        tokens = tokens.to(device=device, dtype=torch.long)
+
+        # 2. Forward pass.
+        # The model predicts the next token at every sequence position.
+        logits = model(
+            tokens,
+            passes=passes
+        )
+
+        # 3. Calculate the combined language modeling loss.
+        loss = lm_loss(
+            logits,
+            tokens,
+            answer_pos,
+            answer_weight
+        )
+
+        # 4. Clear gradients from the previous optimization step.
+        optimizer.zero_grad()
+
+        # 5. Backpropagate the loss.
+        loss.backward()
+
+        # 6. Update model parameters.
+        optimizer.step()
+
+        # Record the scalar loss as a standard Python float.
+        losses.append(float(loss.detach().item()))
+
+    return losses
+
