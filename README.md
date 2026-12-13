@@ -33,6 +33,7 @@ python scaffold.py
 - [x] **11.** distill_loss
 - [x] **12.** heal
 - [x] **13.** fp4_quantize
+- [x] **14.** sample_continuations
 
 ---
 

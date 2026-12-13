@@ -2098,3 +2098,194 @@ def set_fp4(model, on=True):
         # SparseMoE.forward already supports this weight transformation.
         block.moe.weight_fn = fp4_ste if on else None
 
+# Step 14 - sample_continuations
+def sample_continuations(
+    model,
+    prompt,
+    n_new,
+    n_samples,
+    temperature=1.0,
+    generator=None
+):
+    """
+    Generate multiple autoregressive continuations from a prompt.
+
+    The model generates one token per sample at each iteration.
+    Previously generated tokens are appended to the sequence and
+    used as context for subsequent predictions.
+
+    Args:
+        model (nn.Module): Trained language model.
+        prompt (torch.Tensor): One-dimensional tensor of prompt
+            token IDs, with dtype torch.long.
+        n_new (int): Number of new tokens to generate.
+        n_samples (int): Number of independent continuations.
+        temperature (float): Sampling temperature. Lower values
+            make sampling more deterministic; higher values
+            produce more varied distributions.
+        generator (torch.Generator or None): Optional random
+            generator for reproducible sampling.
+
+    Returns:
+        torch.Tensor: Long tensor of shape (n_samples, n_new),
+            containing generated tokens without the original prompt.
+    """
+    # ---------------------------------------------------------
+    # 1. Validate the inputs.
+    # ---------------------------------------------------------
+
+    if prompt.ndim != 1:
+        raise ValueError("prompt must be a one-dimensional tensor.")
+
+    if prompt.dtype != torch.long:
+        raise ValueError("prompt must have dtype torch.long.")
+
+    if not isinstance(n_new, int) or isinstance(n_new, bool) or n_new < 0:
+        raise ValueError("n_new must be a non-negative integer.")
+
+    if not isinstance(n_samples, int) or isinstance(n_samples, bool) or n_samples <= 0:
+        raise ValueError("n_samples must be a positive integer.")
+
+    if (
+        not isinstance(temperature, (int, float))
+        or isinstance(temperature, bool)
+        or not math.isfinite(float(temperature))
+        or temperature <= 0
+    ):
+        raise ValueError("temperature must be a finite positive number.")
+
+    if n_new > 0 and prompt.numel() == 0:
+        raise ValueError("prompt must not be empty when generating tokens.")
+
+    # ---------------------------------------------------------
+    # 2. Determine the model device.
+    # ---------------------------------------------------------
+
+    # Support both regular models and parameterless test models.
+    parameter = next(model.parameters(), None)
+
+    if parameter is not None:
+        device = parameter.device
+    else:
+        buffer = next(model.buffers(), None)
+        device = buffer.device if buffer is not None else prompt.device
+
+    prompt = prompt.to(device=device)
+
+    # ---------------------------------------------------------
+    # 3. Prepare the input sequences.
+    # ---------------------------------------------------------
+
+    # Each sample starts with an independent copy of the prompt.
+    #
+    # Shape: (n_samples, len(prompt))
+    tokens = prompt.unsqueeze(0).expand(
+        n_samples, -1
+    ).clone()
+
+    # Put the model into evaluation mode.
+    model.eval()
+
+    # Store only the newly generated tokens.
+    generated = []
+
+    # Disable gradient computation during generation.
+    with torch.no_grad():
+
+        # -----------------------------------------------------
+        # 4. Autoregressive generation.
+        # -----------------------------------------------------
+
+        for _ in range(n_new):
+
+            # Compute next-token predictions for every sequence.
+            logits = model(tokens)
+
+            # Extract logits at the final sequence position.
+            # Shape: (n_samples, vocab)
+            next_logits = logits[:, -1, :]
+
+            # Apply temperature scaling.
+            next_logits = next_logits / temperature
+
+            # Convert logits into sampling probabilities.
+            probs = F.softmax(
+                next_logits,
+                dim=-1
+            )
+
+            # Sample exactly one token independently for each row.
+            # Shape: (n_samples, 1)
+            next_token = torch.multinomial(
+                probs,
+                num_samples=1,
+                generator=generator
+            )
+
+            # Append the sampled token to the complete sequences.
+            tokens = torch.cat(
+                [tokens, next_token],
+                dim=1
+            )
+
+            # Keep the generated token separately.
+            generated.append(next_token)
+
+    # ---------------------------------------------------------
+    # 5. Return only the generated continuations.
+    # ---------------------------------------------------------
+
+    if n_new == 0:
+        return torch.empty(
+            (n_samples, 0),
+            dtype=torch.long,
+            device=device
+        )
+
+    # Concatenate all generated token columns.
+    # Shape: (n_samples, n_new)
+    samples = torch.cat(
+        generated,
+        dim=1
+    )
+
+    return samples
+
+
+def distinct_share(samples):
+    """
+    Calculate the proportion of unique generated continuations.
+
+    Two continuations are considered identical when every token
+    in their corresponding rows matches.
+
+    Args:
+        samples (torch.Tensor): Long tensor of shape (n, L),
+            containing generated continuations.
+
+    Returns:
+        float: Number of unique rows divided by the total
+            number of generated samples.
+
+        Returns NaN when there are no samples.
+    """
+    if not isinstance(samples, torch.Tensor) or samples.ndim != 2:
+        raise ValueError(
+            "samples must be a two-dimensional tensor of shape (n, L)."
+        )
+
+    n = samples.shape[0]
+
+    # Handle an empty collection of samples.
+    if n == 0:
+        return float("nan")
+
+    # Count the number of distinct continuation rows.
+    n_unique = torch.unique(
+        samples,
+        dim=0
+    ).shape[0]
+
+    # Return the unique-sample proportion as a Python float.
+    return float(n_unique / n)
+
