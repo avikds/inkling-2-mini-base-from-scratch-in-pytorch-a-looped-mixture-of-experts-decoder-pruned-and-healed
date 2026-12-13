@@ -21,6 +21,7 @@ python scaffold.py
 ## Steps
 
 - [x] **1.** SparseMoE
+- [x] **2.** CausalAttention
 
 ---
 

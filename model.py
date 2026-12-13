@@ -180,3 +180,166 @@ class SparseMoE(nn.Module):
 
         return out, chosen
 
+# Step 2 - CausalAttention
+class CausalAttention(nn.Module):
+    """
+    Causal multi-head self-attention layer.
+
+    Each position attends only to itself and earlier positions.
+    Supports both global causal attention and local-window attention.
+
+    Input:
+        x: Tensor of shape (B, T, d).
+
+    Returns:
+        Tensor of shape (B, T, d).
+    """
+
+    def __init__(self, d, n_heads, window=None):
+        """
+        Initialize the causal multi-head attention layer.
+
+        Args:
+            d (int): Model embedding dimension.
+            n_heads (int): Number of attention heads.
+            window (int or None): Local attention window size.
+                None enables global causal attention.
+        """
+        super().__init__()
+
+        if d <= 0 or n_heads <= 0:
+            raise ValueError("d and n_heads must be positive.")
+
+        if d % n_heads != 0:
+            raise ValueError("d must be divisible by n_heads.")
+
+        if window is not None:
+            if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
+                raise ValueError("window must be a positive integer or None.")
+
+        self.n_heads = n_heads
+        self.window = window
+
+        # Separate linear projections for queries, keys, and values.
+        self.q = nn.Linear(d, d, bias=False)
+        self.k = nn.Linear(d, d, bias=False)
+        self.v = nn.Linear(d, d, bias=False)
+
+        # Final projection after concatenating all attention heads.
+        self.out = nn.Linear(d, d, bias=False)
+
+    def allowed(self, T):
+        """
+        Construct the causal attention mask.
+
+        A position i can attend to position j only when:
+            1. j <= i (causal constraint).
+            2. i - j < window (when local attention is enabled).
+
+        Args:
+            T (int): Sequence length.
+
+        Returns:
+            torch.Tensor: Boolean mask of shape (T, T).
+                True indicates an allowed attention connection.
+        """
+        # Position indices: [0, 1, ..., T-1].
+        positions = torch.arange(T)
+
+        # Broadcasting creates row indices i and column indices j.
+        i = positions[:, None]
+        j = positions[None, :]
+
+        # 1. Causal constraint: a position cannot attend to the future.
+        mask = j <= i
+
+        # 2. Apply the local attention window when specified.
+        if self.window is not None:
+            mask = mask & ((i - j) < self.window)
+
+        return mask
+
+    def forward(self, x):
+        """
+        Perform multi-head causal self-attention.
+
+        Args:
+            x (torch.Tensor): Input tensor of shape (B, T, d).
+
+        Returns:
+            torch.Tensor: Attention output of shape (B, T, d).
+        """
+        if x.ndim != 3:
+            raise ValueError(
+                "Expected input of shape (B, T, d)."
+            )
+
+        B, T, d = x.shape
+
+        if d != self.q.in_features:
+            raise ValueError(
+                f"Expected embedding dimension {self.q.in_features}, got {d}."
+            )
+
+        # Dimension of each attention head.
+        d_head = d // self.n_heads
+
+        # 1. Project the input into queries, keys, and values.
+        q = self.q(x)
+        k = self.k(x)
+        v = self.v(x)
+
+        # Split the embedding dimension into multiple attention heads.
+        # Shape: (B, T, n_heads, d_head).
+        q = q.reshape(B, T, self.n_heads, d_head)
+        k = k.reshape(B, T, self.n_heads, d_head)
+        v = v.reshape(B, T, self.n_heads, d_head)
+
+        # Move the head dimension before the sequence dimension.
+        # Shape: (B, n_heads, T, d_head).
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        # 2. Calculate scaled dot-product attention scores.
+        # Shape: (B, n_heads, T, T).
+        scores = torch.matmul(
+            q,
+            k.transpose(-2, -1)
+        ) / math.sqrt(d_head)
+
+        # Construct the causal/local attention mask.
+        mask = self.allowed(T).to(device=scores.device)
+
+        # Prevent attention to disallowed positions.
+        # Negative infinity ensures their softmax probabilities are zero.
+        scores = scores.masked_fill(
+            ~mask,
+            float("-inf")
+        )
+
+        # Normalize attention scores across the key positions.
+        # Shape: (B, n_heads, T, T).
+        attention_weights = torch.softmax(
+            scores,
+            dim=-1
+        )
+
+        # 3. Compute the weighted sum of the value vectors.
+        # Shape: (B, n_heads, T, d_head).
+        head_output = torch.matmul(
+            attention_weights,
+            v
+        )
+
+        # Move the sequence dimension back and concatenate all heads.
+        # Shape: (B, T, n_heads, d_head).
+        head_output = head_output.transpose(1, 2).contiguous()
+
+        # Merge the attention heads back into the embedding dimension.
+        # Shape: (B, T, d).
+        combined = head_output.reshape(B, T, d)
+
+        # Apply the final output projection.
+        return self.out(combined)
+
