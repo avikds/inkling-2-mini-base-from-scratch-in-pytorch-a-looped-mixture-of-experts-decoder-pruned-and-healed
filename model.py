@@ -12,7 +12,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-
 class SparseMoE(nn.Module):
     """
     Sparse Mixture-of-Experts (MoE) feed-forward layer.
