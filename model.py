@@ -1772,3 +1772,152 @@ def distill_loss(student_logits, teacher_logits, temperature=1.0):
     # Apply temperature-squared scaling.
     return (temperature ** 2) * mean_kl
 
+# Step 12 - heal
+def heal(
+    student,
+    teacher,
+    steps,
+    batch_size=64,
+    lr=1e-3,
+    temperature=2.0,
+    generator=None
+):
+    """
+    Heal a pruned student model by distilling knowledge from
+    an unpruned teacher model.
+
+    The teacher provides fixed next-token probability distributions.
+    The student is trained to match these distributions using
+    temperature-scaled KL divergence.
+
+    Args:
+        student (nn.Module): Pruned model to be trained.
+        teacher (nn.Module): Original unpruned teacher model.
+        steps (int): Number of optimization steps.
+        batch_size (int): Number of lookup examples per step.
+        lr (float): Adam learning rate.
+        temperature (float): Distillation temperature.
+        generator (torch.Generator or None): Optional generator
+            for reproducible lookup-task data generation.
+
+    Returns:
+        list[float]: Distillation losses, one Python float per step.
+    """
+    if not isinstance(steps, int) or isinstance(steps, bool) or steps < 0:
+        raise ValueError("steps must be a non-negative integer.")
+
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive.")
+
+    if lr <= 0:
+        raise ValueError("lr must be positive.")
+
+    if temperature <= 0:
+        raise ValueError("temperature must be positive.")
+
+    # Put the student in training mode.
+    student.train()
+
+    # The teacher is a fixed target and must not be trained.
+    teacher.eval()
+
+    # Optimize only the student parameters.
+    optimizer = torch.optim.Adam(
+        student.parameters(),
+        lr=lr
+    )
+
+    # Store one Python float per optimization step.
+    losses = []
+
+    # Determine the device used by the student model.
+    parameter = next(student.parameters(), None)
+
+    if parameter is not None:
+        device = parameter.device
+    else:
+        buffer = next(student.buffers(), None)
+        device = buffer.device if buffer is not None else None
+
+    # ---------------------------------------------------------
+    # Knowledge distillation training loop
+    # ---------------------------------------------------------
+
+    for step in range(steps):
+
+        # 1. Generate a fresh lookup-task batch.
+        #
+        # answer_pos and hops are not used because the teacher's
+        # probability distributions are the only training targets.
+        tokens, answer_pos, hops = lookup_batch(
+            batch_size,
+            generator
+        )
+
+        # Move input tokens to the student's device.
+        if device is not None:
+            tokens = tokens.to(device=device, dtype=torch.long)
+
+        # 2. Compute teacher predictions without tracking gradients.
+        with torch.no_grad():
+            teacher_logits = teacher(tokens)
+
+        # 3. Compute student predictions with gradient tracking.
+        student_logits = student(tokens)
+
+        # 4. Calculate temperature-scaled distillation loss.
+        loss = distill_loss(
+            student_logits,
+            teacher_logits,
+            temperature=temperature
+        )
+
+        # 5. Clear gradients from the previous optimization step.
+        optimizer.zero_grad()
+
+        # 6. Backpropagate through the student only.
+        loss.backward()
+
+        # 7. Update the student parameters.
+        optimizer.step()
+
+        # Record the loss as a standard Python float.
+        losses.append(float(loss.detach().item()))
+
+    return losses
+
+
+def recovery_ratio(before, pruned, healed):
+    """
+    Calculate the fraction of pruning-induced damage recovered
+    through knowledge distillation.
+
+    Formula:
+        (pruned - healed) / (pruned - before)
+
+    If pruning changed the measurement by less than 1e-12,
+    return 1.0 because no meaningful damage was introduced.
+
+    Args:
+        before (float): Measurement before pruning.
+        pruned (float): Measurement after pruning but before healing.
+        healed (float): Measurement after healing.
+
+    Returns:
+        float: Recovery ratio.
+    """
+    # Convert measurements to Python floats.
+    before = float(before)
+    pruned = float(pruned)
+    healed = float(healed)
+
+    # Calculate the damage introduced by pruning.
+    damage = pruned - before
+
+    # Handle cases where pruning caused negligible change.
+    if abs(damage) < 1e-12:
+        return 1.0
+
+    # Calculate the fraction of lost performance recovered.
+    return float((pruned - healed) / damage)
+

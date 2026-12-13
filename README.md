@@ -31,6 +31,7 @@ python scaffold.py
 - [x] **9.** expert_usage
 - [x] **10.** prune_experts
 - [x] **11.** distill_loss
+- [x] **12.** heal
 
 ---
 
