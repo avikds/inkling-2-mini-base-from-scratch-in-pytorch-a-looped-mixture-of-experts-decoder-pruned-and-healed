@@ -1117,3 +1117,137 @@ def train_lm(
 
     return losses
 
+# Step 7 - accuracy_by_hops
+def accuracy_by_hops(model, batch, passes=None, max_hops=5):
+    """
+    Calculate answer accuracy grouped by the number of lookup hops.
+
+    Predictions are taken from the logits immediately preceding
+    each answer token.
+
+    Questions are grouped into hop-count categories:
+        - 1 to max_hops - 1: Exactly that many hops.
+        - max_hops: max_hops or more hops.
+        - "all": All questions combined.
+
+    Empty categories return float("nan").
+
+    Args:
+        model (nn.Module): Language model to evaluate.
+        batch (tuple): (tokens, answer_pos, hops), as returned
+            by lookup_batch.
+        passes (int or None): Number of loop iterations.
+            None uses the model's default pass count.
+        max_hops (int): Maximum hop category.
+
+    Returns:
+        dict: Python float accuracy values indexed by hop count
+              and "all".
+    """
+    if not isinstance(max_hops, int) or isinstance(max_hops, bool) or max_hops < 1:
+        raise ValueError("max_hops must be a positive integer.")
+
+    # Unpack the lookup batch.
+    tokens, answer_pos, hops = batch
+
+    if tokens.ndim != 2:
+        raise ValueError("tokens must have shape (B, T).")
+
+    if answer_pos.ndim != 2 or hops.ndim != 2:
+        raise ValueError("answer_pos and hops must have shape (B, Q).")
+
+    if answer_pos.shape != hops.shape:
+        raise ValueError("answer_pos and hops must have matching shapes.")
+
+    if answer_pos.shape[0] != tokens.shape[0]:
+        raise ValueError("Batch dimensions must match.")
+
+    # Determine the model device.
+    # Parameterless models are supported by falling back to their
+    # buffers, or to the input tensor's device if no buffers exist.
+    parameter = next(model.parameters(), None)
+
+    if parameter is not None:
+        device = parameter.device
+    else:
+        buffer = next(model.buffers(), None)
+        device = buffer.device if buffer is not None else tokens.device
+
+    # Move batch tensors to the model's device.
+    tokens = tokens.to(device=device, dtype=torch.long)
+    answer_pos = answer_pos.to(device=device, dtype=torch.long)
+    hops = hops.to(device=device)
+
+    # Switch to evaluation mode.
+    model.eval()
+
+    # Disable gradient computation during evaluation.
+    with torch.no_grad():
+
+        # Forward pass with the requested number of loop passes.
+        logits = model(tokens, passes=passes)
+
+        B, T, V = logits.shape
+
+        if logits.device != device:
+            raise ValueError("Model logits and input tensors must be on the same device.")
+
+        if answer_pos.numel() > 0:
+            if torch.any(answer_pos < 1) or torch.any(answer_pos >= T):
+                raise ValueError(
+                    "Answer positions must be between 1 and T - 1."
+                )
+
+        # 1. Obtain predictions from answer_pos - 1.
+        batch_indices = torch.arange(
+            B, device=device
+        ).unsqueeze(1)
+
+        answer_logits = logits[
+            batch_indices,
+            answer_pos - 1
+        ]
+
+        # 2. Predict the answer token using argmax.
+        predictions = answer_logits.argmax(dim=-1)
+
+        # Obtain the actual answer tokens.
+        targets = tokens.gather(
+            dim=1,
+            index=answer_pos
+        )
+
+        # Determine which predictions are correct.
+        correct = predictions.eq(targets)
+
+        # Flatten correctness and hop-count tensors.
+        correct = correct.reshape(-1)
+        hops = hops.reshape(-1)
+
+        # 3. Calculate accuracy for each hop category.
+        results = {}
+
+        for h in range(1, max_hops + 1):
+
+            if h < max_hops:
+                # Exact hop count for all categories except the last.
+                mask = hops == h
+            else:
+                # The final category includes max_hops or more.
+                mask = hops >= max_hops
+
+            selected = correct[mask]
+
+            if selected.numel() == 0:
+                results[h] = float("nan")
+            else:
+                results[h] = float(selected.float().mean().item())
+
+        # 4. Calculate overall accuracy.
+        if correct.numel() == 0:
+            results["all"] = float("nan")
+        else:
+            results["all"] = float(correct.float().mean().item())
+
+    return results
+
