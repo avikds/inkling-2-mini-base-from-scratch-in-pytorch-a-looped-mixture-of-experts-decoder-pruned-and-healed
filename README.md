@@ -29,6 +29,7 @@ python scaffold.py
 - [x] **7.** accuracy_by_hops
 - [x] **8.** compare_loops
 - [x] **9.** expert_usage
+- [x] **10.** prune_experts
 
 ---
 

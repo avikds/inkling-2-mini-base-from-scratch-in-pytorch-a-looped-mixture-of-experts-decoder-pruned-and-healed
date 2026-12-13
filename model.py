@@ -1528,3 +1528,180 @@ def expert_usage(model, batches, passes=None):
 
     return usage
 
+# Step 10 - prune_experts
+import copy
+
+
+def prune_experts(model, usage, keep):
+    """
+    Create a pruned copy of the model by retaining the most frequently
+    selected experts in every SparseMoE layer.
+
+    Experts are ranked by usage in descending order. When two experts
+    have equal usage, the expert with the lower original index is
+    preferred.
+
+    The retained experts are stored in ascending order of their
+    original indices.
+
+    Args:
+        model (nn.Module): Original trained LoopedDecoder.
+        usage (torch.Tensor): Expert usage counts of shape
+            (n_blocks, n_experts).
+        keep (int): Number of experts to retain in each block.
+
+    Returns:
+        tuple:
+            pruned (nn.Module): Deep-copied model containing only
+                the retained experts.
+            kept (torch.Tensor): Long tensor of shape
+                (n_blocks, keep), containing the original indices
+                of the retained experts in ascending order.
+
+    Raises:
+        ValueError: If keep is outside the valid range or usage
+            has an incompatible shape.
+    """
+
+    # ---------------------------------------------------------
+    # 1. Validate the pruning configuration.
+    # ---------------------------------------------------------
+
+    n_blocks = len(model.blocks)
+
+    if n_blocks == 0:
+        raise ValueError("The model must contain at least one block.")
+
+    n_experts = model.blocks[0].moe.n_experts
+    top_k = model.blocks[0].moe.top_k
+
+    if not isinstance(keep, int) or isinstance(keep, bool):
+        raise ValueError("keep must be an integer.")
+
+    if not top_k <= keep <= n_experts:
+        raise ValueError(
+            f"keep must satisfy top_k <= keep <= n_experts "
+            f"({top_k} <= keep <= {n_experts})."
+        )
+
+    if usage.ndim != 2 or usage.shape != (n_blocks, n_experts):
+        raise ValueError(
+            f"usage must have shape ({n_blocks}, {n_experts})."
+        )
+
+    # ---------------------------------------------------------
+    # 2. Deep-copy the original model.
+    # ---------------------------------------------------------
+
+    # All pruning operations will be performed on this copy.
+    # The original model and its parameters remain unchanged.
+    pruned = copy.deepcopy(model)
+
+    # Store the original indices of the retained experts.
+    kept_indices = []
+
+    # ---------------------------------------------------------
+    # 3. Prune each decoder block independently.
+    # ---------------------------------------------------------
+
+    for k, block in enumerate(pruned.blocks):
+
+        moe = block.moe
+
+        if moe.n_experts != n_experts or moe.top_k != top_k:
+            raise ValueError(
+                "All MoE blocks must have consistent expert counts "
+                "and top_k values."
+            )
+
+        # Retrieve this block's expert usage statistics.
+        counts = usage[k].detach().cpu().tolist()
+
+        # Rank experts by:
+        #   1. Higher usage first.
+        #   2. Lower original index first when usage is tied.
+        ranked_experts = sorted(
+            range(n_experts),
+            key=lambda expert_idx: (-counts[expert_idx], expert_idx)
+        )
+
+        # Select the keep most frequently used experts.
+        selected = ranked_experts[:keep]
+
+        # Store surviving experts in ascending original-index order.
+        selected.sort()
+
+        kept_indices.append(selected)
+
+        # Create an index tensor on the same device as the expert weights.
+        indices = torch.tensor(
+            selected,
+            dtype=torch.long,
+            device=moe.w_in.device
+        )
+
+        # -----------------------------------------------------
+        # 4. Slice the expert parameters.
+        # -----------------------------------------------------
+
+        with torch.no_grad():
+
+            # Retain the selected input projection matrices.
+            # Original shape: (n_experts, d_hidden, d)
+            # New shape:      (keep, d_hidden, d)
+            moe.w_in = nn.Parameter(
+                moe.w_in.index_select(0, indices).clone()
+            )
+
+            # Retain the selected output projection matrices.
+            # Original shape: (n_experts, d, d_hidden)
+            # New shape:      (keep, d, d_hidden)
+            moe.w_out = nn.Parameter(
+                moe.w_out.index_select(0, indices).clone()
+            )
+
+            # Retain the corresponding router weight rows.
+            # Original shape: (n_experts, d)
+            # New shape:      (keep, d)
+            router_indices = indices.to(moe.router.weight.device)
+
+            moe.router.weight = nn.Parameter(
+                moe.router.weight.index_select(
+                    0, router_indices
+                ).clone()
+            )
+
+            # Handle router bias if one is present.
+            if moe.router.bias is not None:
+                bias_indices = indices.to(moe.router.bias.device)
+
+                moe.router.bias = nn.Parameter(
+                    moe.router.bias.index_select(
+                        0, bias_indices
+                    ).clone()
+                )
+
+        # -----------------------------------------------------
+        # 5. Update the module metadata.
+        # -----------------------------------------------------
+
+        # The MoE layer must now describe the reduced expert count.
+        moe.n_experts = keep
+
+        # Update the router's output dimension accordingly.
+        moe.router.out_features = keep
+
+        # top_k intentionally remains unchanged.
+
+    # ---------------------------------------------------------
+    # 6. Construct the retained-expert index tensor.
+    # ---------------------------------------------------------
+
+    kept = torch.tensor(
+        kept_indices,
+        dtype=torch.long,
+        device=usage.device
+    )
+
+    return pruned, kept
+
