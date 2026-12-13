@@ -575,3 +575,323 @@ class MessageGate(nn.Module):
 
         return correction
 
+# Step 5 - LoopedDecoder
+class LoopedDecoder(nn.Module):
+    """
+    Decoder with a prelude, shared-weight looped blocks, and a coda.
+
+    Architecture:
+        - Prelude blocks execute once.
+        - Middle blocks execute for multiple passes using shared weights.
+        - Coda blocks execute once after the final loop pass.
+
+    Every loop pass starts from the prelude outputs. The previous
+    pass's final middle-block output is communicated to the first
+    middle block through a learnable MessageGate.
+
+    Input:
+        tokens: Long tensor of shape (B, T).
+
+    Returns:
+        logits: Tensor of shape (B, T, vocab).
+
+        When return_routes=True:
+            (logits, routes), where routes contains (block_index, chosen)
+            for every block application.
+    """
+
+    def __init__(
+        self,
+        vocab,
+        d=64,
+        n_heads=4,
+        n_experts=12,
+        top_k=2,
+        d_hidden=32,
+        layout=(1, 2, 1),
+        passes=3,
+        windows=(2, None, 2, None),
+        max_len=64
+    ):
+        """
+        Initialize the looped decoder.
+
+        Args:
+            vocab (int): Vocabulary size.
+            d (int): Model embedding dimension.
+            n_heads (int): Number of attention heads.
+            n_experts (int): Number of experts per MoE layer.
+            top_k (int): Number of selected experts per token.
+            d_hidden (int): Hidden dimension of each expert.
+            layout (tuple): Number of prelude, looped, and coda blocks.
+            passes (int): Default number of loop iterations.
+            windows (tuple): Attention window for each stored block.
+                None indicates global causal attention.
+            max_len (int): Maximum supported sequence length.
+        """
+        super().__init__()
+
+        # Store the decoder architecture configuration.
+        self.layout = tuple(layout)
+        self.passes = passes
+
+        if len(self.layout) != 3:
+            raise ValueError(
+                "layout must contain (n_prelude, n_loop, n_coda)."
+            )
+
+        if any(
+            not isinstance(n, int) or isinstance(n, bool) or n < 0
+            for n in self.layout
+        ):
+            raise ValueError(
+                "All layout values must be non-negative integers."
+            )
+
+        if not isinstance(passes, int) or isinstance(passes, bool) or passes < 1:
+            raise ValueError("passes must be a positive integer.")
+
+        if len(windows) != sum(self.layout):
+            raise ValueError(
+                "The number of attention windows must match "
+                "the total number of stored blocks."
+            )
+
+        # Token embedding and learned positional embedding.
+        self.tok = nn.Embedding(vocab, d)
+        self.pos = nn.Embedding(max_len, d)
+
+        # Create all decoder blocks.
+        #
+        # Block k receives k + 1 source tensors:
+        #   - The initial token and position embeddings.
+        #   - The outputs of all preceding stored blocks.
+        #
+        # Middle blocks are stored only once and reused across passes.
+        self.blocks = nn.ModuleList([
+            Block(
+                d,
+                n_heads,
+                n_experts,
+                top_k,
+                d_hidden,
+                n_sources=k + 1,
+                window=windows[k]
+            )
+            for k in range(sum(self.layout))
+        ])
+
+        # Learned gate for communicating information between loop passes.
+        self.gate = MessageGate()
+
+        # Final normalization and vocabulary projection.
+        self.norm = nn.LayerNorm(d)
+        self.head = nn.Linear(d, vocab, bias=False)
+
+    def forward(self, tokens, passes=None, return_routes=False):
+        """
+        Execute the looped decoder.
+
+        Execution sequence:
+            1. Token and positional embeddings.
+            2. Prelude blocks, executed once.
+            3. Middle blocks, executed for the requested passes.
+            4. Coda blocks, executed once.
+            5. Final normalization and vocabulary projection.
+
+        Every loop pass starts from the same prelude outputs.
+        The previous pass's message enters through the gate only
+        at the first middle block.
+
+        Args:
+            tokens (torch.Tensor): Token IDs of shape (B, T).
+            passes (int or None): Number of loop iterations.
+                None uses self.passes.
+            return_routes (bool): Whether to return expert routing
+                information for every block application.
+
+        Returns:
+            torch.Tensor or tuple:
+                logits: Tensor of shape (B, T, vocab).
+
+                When return_routes=True:
+                    (logits, routes)
+        """
+        if tokens.ndim != 2:
+            raise ValueError("tokens must have shape (B, T).")
+
+        B, T = tokens.shape
+
+        if T > self.pos.num_embeddings:
+            raise ValueError(
+                f"Sequence length {T} exceeds maximum supported "
+                f"length {self.pos.num_embeddings}."
+            )
+
+        # Use the constructor's default pass count unless overridden.
+        n_passes = self.passes if passes is None else passes
+
+        if (
+            not isinstance(n_passes, int)
+            or isinstance(n_passes, bool)
+            or n_passes < 1
+        ):
+            raise ValueError("passes must be a positive integer.")
+
+        n_prelude, n_loop, n_coda = self.layout
+
+        # ---------------------------------------------------------
+        # 1. Token and positional embeddings
+        # ---------------------------------------------------------
+
+        positions = torch.arange(T, device=tokens.device)
+
+        h0 = self.tok(tokens) + self.pos(positions)
+
+        # Keep a list of all available block outputs.
+        # Every block reads these outputs as its sources.
+        outs = [h0]
+
+        # Record (block_index, chosen_experts) for every application.
+        routes = []
+
+        # ---------------------------------------------------------
+        # 2. Prelude: execute each prelude block exactly once
+        # ---------------------------------------------------------
+
+        for k in range(n_prelude):
+
+            h, chosen = self.blocks[k](outs)
+
+            # Append the current block output to the source list.
+            outs.append(h)
+
+            # Record expert routing information.
+            routes.append((k, chosen))
+
+        # Preserve the outputs produced by the prelude.
+        # Every loop pass starts from this same list.
+        prelude_outs = outs.copy()
+
+        # Message from the previous loop pass.
+        message = None
+
+        # ---------------------------------------------------------
+        # 3. Loop: execute the shared middle blocks repeatedly
+        # ---------------------------------------------------------
+
+        for p in range(n_passes):
+
+            # Reset the source list to the prelude outputs.
+            # This prevents outputs from previous passes from
+            # accumulating as ordinary block sources.
+            outs = prelude_outs.copy()
+
+            # Execute all middle blocks in their original order.
+            for k in range(n_prelude, n_prelude + n_loop):
+
+                block = self.blocks[k]
+
+                extra = None
+
+                # On passes after the first, communicate the
+                # previous pass's message to the first loop block.
+                if p > 0 and k == n_prelude:
+
+                    # Compute the input this block would normally read.
+                    base = mix_sources(outs, block.scores)
+
+                    # Compute the gated message correction.
+                    extra = self.gate(base, message)
+
+                # Execute the block with its current sources.
+                # Only the first loop block on later passes
+                # receives the additional message correction.
+                h, chosen = block(outs, extra=extra)
+
+                # Append this pass's output.
+                # Subsequent middle blocks can read it immediately.
+                outs.append(h)
+
+                # Record the block index and expert selections.
+                routes.append((k, chosen))
+
+            # The final output of the middle blocks is the message
+            # that will be communicated during the next pass.
+            if n_loop > 0:
+                message = outs[-1]
+
+        # At this point, outs contains the prelude outputs and
+        # the outputs from the final loop pass.
+
+        # ---------------------------------------------------------
+        # 4. Coda: execute the remaining blocks exactly once
+        # ---------------------------------------------------------
+
+        coda_start = n_prelude + n_loop
+
+        for k in range(coda_start, len(self.blocks)):
+
+            h, chosen = self.blocks[k](outs)
+
+            outs.append(h)
+
+            routes.append((k, chosen))
+
+        # ---------------------------------------------------------
+        # 5. Final normalization and vocabulary projection
+        # ---------------------------------------------------------
+
+        last_output = outs[-1]
+
+        logits = self.head(self.norm(last_output))
+
+        # Return routing information when requested.
+        if return_routes:
+            return logits, routes
+
+        return logits
+
+    def count_layers(self, passes=None):
+        """
+        Calculate the number of stored blocks and block applications.
+
+        Stored blocks are counted once, regardless of how many
+        times the middle blocks execute.
+
+        Args:
+            passes (int or None): Number of loop iterations.
+                None uses self.passes.
+
+        Returns:
+            tuple:
+                (stored, applied)
+
+                stored: Total number of distinct stored blocks.
+                applied: Total number of block applications in one
+                         forward pass.
+        """
+        n_passes = self.passes if passes is None else passes
+
+        if (
+            not isinstance(n_passes, int)
+            or isinstance(n_passes, bool)
+            or n_passes < 1
+        ):
+            raise ValueError("passes must be a positive integer.")
+
+        n_prelude, n_loop, n_coda = self.layout
+
+        # Number of distinct blocks stored in the model.
+        stored = len(self.blocks)
+
+        # Prelude and coda execute once.
+        # Middle blocks execute once per loop pass.
+        applied = (
+            n_prelude
+            + n_loop * n_passes
+            + n_coda
+        )
+
+        return stored, applied
+
