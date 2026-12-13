@@ -1431,3 +1431,100 @@ def compare_loops(
 
     return report
 
+# Step 9 - expert_usage
+def expert_usage(model, batches, passes=None):
+    """
+    Count how often each expert is selected in every decoder block.
+
+    Every selected expert contributes one count, including all top_k
+    choices for each token. Repeated applications of looped blocks
+    are counted independently.
+
+    Args:
+        model (nn.Module): Trained LoopedDecoder model.
+        batches (list): List of token tensors, each with shape (B, T).
+        passes (int or None): Number of loop iterations.
+            None uses the model's default pass count.
+
+    Returns:
+        torch.Tensor: Long tensor of shape (n_blocks, n_experts),
+            containing the total selection count for each expert.
+    """
+    # Determine the number of stored decoder blocks.
+    n_blocks = len(model.blocks)
+
+    if n_blocks == 0:
+        raise ValueError("The model must contain at least one decoder block.")
+
+    # All MoE layers have the same number of experts.
+    n_experts = model.blocks[0].moe.n_experts
+
+    # Initialize expert usage counts.
+    # CPU output provides a consistent count tensor regardless
+    # of whether the model is running on CPU or GPU.
+    usage = torch.zeros(
+        n_blocks,
+        n_experts,
+        dtype=torch.long
+    )
+
+    # Determine the model's device.
+    # Also support models without parameters or buffers.
+    parameter = next(model.parameters(), None)
+
+    if parameter is not None:
+        device = parameter.device
+    else:
+        buffer = next(model.buffers(), None)
+        device = buffer.device if buffer is not None else None
+
+    # Switch the model to evaluation mode.
+    model.eval()
+
+    # Expert counting does not require gradient computation.
+    with torch.no_grad():
+
+        # Process every batch independently.
+        for tokens in batches:
+
+            if tokens.ndim != 2:
+                raise ValueError("Each batch must have shape (B, T).")
+
+            # Move tokens to the model's device.
+            if device is not None:
+                tokens = tokens.to(device=device)
+
+            # Run the decoder and retrieve expert routing information.
+            _, routes = model(
+                tokens,
+                passes=passes,
+                return_routes=True
+            )
+
+            # Every route contains:
+            #   k:      stored decoder block index.
+            #   chosen: selected expert indices for that application.
+            for k, chosen in routes:
+
+                if not 0 <= k < n_blocks:
+                    raise ValueError("Invalid decoder block index in routes.")
+
+                # Flatten all token and top-k dimensions.
+                # Every selected expert must contribute one count.
+                expert_indices = chosen.detach().reshape(-1).to(
+                    device="cpu",
+                    dtype=torch.long
+                )
+
+                # Count occurrences of every expert in this application.
+                counts = torch.bincount(
+                    expert_indices,
+                    minlength=n_experts
+                )
+
+                # Accumulate counts for the corresponding stored block.
+                # Repeated loop applications accumulate in the same row.
+                usage[k] += counts
+
+    return usage
+

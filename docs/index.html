@@ -221,7 +221,7 @@
               
             </div>
           
-            <div class="part-reveal" style="opacity: 0.6">
+            <div class="part-reveal" style="opacity: 1">
               <h3 class="part-title">Part 3: Prune and Heal</h3>
               <p class="part-description">Turn the trained model into a smaller one the way the base checkpoint was made: count how often every expert is used, keep the most used third of the experts in every layer, and then train the pruned model to match the next-token distributions of a teacher until the remaining experts have taken over the work of the deleted ones. Inkling 2 Mini Base is the checkpoint at the end of that healing phase. The counting rule and the distillation loss are this project&#39;s own small versions.</p>
               
