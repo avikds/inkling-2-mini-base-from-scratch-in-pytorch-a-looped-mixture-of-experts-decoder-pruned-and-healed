@@ -1921,3 +1921,180 @@ def recovery_ratio(before, pruned, healed):
     # Calculate the fraction of lost performance recovered.
     return float((pruned - healed) / damage)
 
+# Step 13 - fp4_quantize
+FP4_GRID = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def fp4_quantize(w, block=16):
+    """
+    Quantize a floating-point tensor using the illustrative FP4 grid.
+
+    Each consecutive block of values along the last dimension shares
+    one scaling factor.
+
+    The scale of each block is:
+        scale = max(abs(block_values)) / 6
+
+    Each value is mapped to:
+        sign(x) * nearest_FP4_value * scale
+
+    Ties between FP4 grid values are rounded upward.
+
+    Args:
+        w (torch.Tensor): Floating-point weight tensor.
+        block (int): Number of consecutive values sharing one scale.
+
+    Returns:
+        torch.Tensor: Quantized tensor with the same shape, dtype,
+                      and device as the input.
+
+    Raises:
+        ValueError: If block is invalid or the last dimension is
+                    not divisible by block.
+        TypeError: If w is not a floating-point tensor.
+    """
+    if not isinstance(block, int) or isinstance(block, bool) or block <= 0:
+        raise ValueError("block must be a positive integer.")
+
+    if not isinstance(w, torch.Tensor) or w.ndim < 1:
+        raise ValueError("w must be a tensor with at least one dimension.")
+
+    if not w.is_floating_point():
+        raise TypeError("w must be a floating-point tensor.")
+
+    if w.shape[-1] % block != 0:
+        raise ValueError(
+            "The last dimension of w must be divisible by block."
+        )
+
+    # Use higher precision for stable scaling and nearest-grid selection.
+    # The result is converted back to the original dtype at the end.
+    work_dtype = (
+        torch.float64 if w.dtype == torch.float64 else torch.float32
+    )
+
+    w_work = w.to(dtype=work_dtype)
+
+    # Number of quantization blocks along the last dimension.
+    n_blocks = w.shape[-1] // block
+
+    # 1. Split the last dimension into consecutive blocks.
+    #
+    # Shape:
+    # (..., n_blocks, block)
+    grouped = w_work.reshape(
+        *w.shape[:-1],
+        n_blocks,
+        block
+    )
+
+    # 2. Calculate the largest absolute magnitude in each block.
+    #
+    # Shape:
+    # (..., n_blocks, 1)
+    max_abs = grouped.abs().amax(
+        dim=-1,
+        keepdim=True
+    )
+
+    # One scaling factor per block.
+    scale = max_abs / 6.0
+
+    # Avoid division by zero for blocks containing only zeros.
+    safe_scale = torch.where(
+        scale > 0,
+        scale,
+        torch.ones_like(scale)
+    )
+
+    # Normalize absolute values relative to their block scales.
+    normalized = grouped.abs() / safe_scale
+
+    # Create the FP4 grid on the same device as the input.
+    grid = torch.tensor(
+        FP4_GRID,
+        device=w.device,
+        dtype=work_dtype
+    )
+
+    # Calculate midpoints between neighboring FP4 grid values.
+    midpoints = (
+        grid[:-1] + grid[1:]
+    ) / 2.0
+
+    # 3. Find the nearest grid entry.
+    #
+    # Using >= ensures that an exact midpoint tie selects
+    # the larger grid value, as required.
+    #
+    # The resulting indices range from 0 to 7.
+    grid_indices = (
+        normalized.unsqueeze(-1) >= midpoints
+    ).sum(dim=-1)
+
+    # Retrieve the corresponding quantized magnitudes.
+    quantized_magnitudes = grid[grid_indices]
+
+    # Restore the original signs and apply the block scales.
+    quantized = (
+        torch.sign(grouped)
+        * quantized_magnitudes
+        * scale
+    )
+
+    # Restore the original tensor shape and dtype.
+    return quantized.reshape(w.shape).to(dtype=w.dtype)
+
+
+def fp4_ste(w, block=16):
+    """
+    Apply FP4 quantization during the forward pass using a
+    straight-through estimator during backpropagation.
+
+    Forward:
+        Uses fp4_quantize(w, block).
+
+    Backward:
+        Treats the quantization operation as the identity function.
+
+    Args:
+        w (torch.Tensor): Floating-point weight tensor.
+        block (int): Number of values per quantization block.
+
+    Returns:
+        torch.Tensor: Quantized forward-pass values with identity
+                      gradients relative to w.
+    """
+    # Calculate the quantized forward-pass values.
+    quantized = fp4_quantize(w, block)
+
+    # Straight-through estimator:
+    # The forward value is exactly quantized.
+    # The backward gradient with respect to w is the identity.
+    return quantized.detach() + (w - w.detach())
+
+
+def set_fp4(model, on=True):
+    """
+    Enable or disable the FP4 forward pass for every expert layer
+    in the decoder.
+
+    When enabled:
+        Each expert's input and output weights are passed through
+        fp4_ste during the forward pass.
+
+    When disabled:
+        The original floating-point weights are used directly.
+
+    The stored model parameters are never modified.
+
+    Args:
+        model (nn.Module): LoopedDecoder model.
+        on (bool): True enables FP4 quantization; False disables it.
+    """
+    # Apply the quantization hook to every stored decoder block.
+    for block in model.blocks:
+
+        # SparseMoE.forward already supports this weight transformation.
+        block.moe.weight_fn = fp4_ste if on else None
+
