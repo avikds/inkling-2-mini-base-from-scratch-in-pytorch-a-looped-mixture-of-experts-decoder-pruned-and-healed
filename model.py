@@ -1251,3 +1251,183 @@ def accuracy_by_hops(model, batch, passes=None, max_hops=5):
 
     return results
 
+# Step 8 - compare_loops
+# Different looping configurations used for the comparison.
+# Each entry contains (layout, passes).
+LOOP_VARIANTS = {
+    "middle": ((1, 2, 1), 3),
+    "last": ((2, 2, 0), 3),
+    "none": ((1, 2, 1), 1)
+}
+
+
+def training_compute(layout, passes, steps, tokens_per_step):
+    """
+    Calculate the total training compute.
+
+    Compute is measured as the number of block applications
+    multiplied by the number of tokens processed and training steps.
+
+    Formula:
+        (n_prelude + passes * n_loop + n_coda)
+        * tokens_per_step * steps
+
+    Args:
+        layout (tuple): (n_prelude, n_loop, n_coda).
+        passes (int): Number of loop iterations.
+        steps (int): Number of training steps.
+        tokens_per_step (int): Number of tokens processed per step.
+
+    Returns:
+        int: Total training compute.
+    """
+    n_prelude, n_loop, n_coda = layout
+
+    # Calculate the number of block applications per token.
+    applications = n_prelude + passes * n_loop + n_coda
+
+    # Calculate total compute across all training steps.
+    return applications * tokens_per_step * steps
+
+
+def compare_loops(
+    budget_steps,
+    batch_size=64,
+    eval_batch=None,
+    seed=0,
+    **model_args
+):
+    """
+    Compare middle-loop, last-loop, and loop-free decoder variants
+    under an equal training-compute budget.
+
+    The compute budget is defined by training the middle-loop
+    architecture for budget_steps.
+
+    Each model is initialized using the same random seed.
+    Each model also receives a reproducibly generated training
+    sequence of lookup-task batches.
+
+    Args:
+        budget_steps (int): Reference number of training steps
+            for the middle-loop configuration.
+        batch_size (int): Training batch size.
+        eval_batch (tuple or None): Optional evaluation batch in
+            the format (tokens, answer_pos, hops). If None, a
+            fixed evaluation batch of 1000 examples is generated.
+        seed (int): Random seed for reproducibility.
+        **model_args: Additional arguments passed to LoopedDecoder.
+
+    Returns:
+        dict: Results for each looping configuration.
+
+        Each entry contains:
+            layout: Decoder block layout.
+            passes: Number of loop iterations.
+            steps: Number of training steps performed.
+            compute: Actual training compute.
+            accuracy: Answer accuracy grouped by hop count.
+            model: Trained decoder model.
+    """
+
+    # ---------------------------------------------------------
+    # 1. Calculate the common training-compute budget.
+    # ---------------------------------------------------------
+
+    # Number of tokens processed in one training step.
+    tokens_per_step = batch_size * SEQ_LEN
+
+    # Use the middle-loop architecture as the reference budget.
+    budget = training_compute(
+        (1, 2, 1),
+        3,
+        budget_steps,
+        tokens_per_step
+    )
+
+    # ---------------------------------------------------------
+    # 2. Prepare a common evaluation batch.
+    # ---------------------------------------------------------
+
+    # All three models must be evaluated on identical examples
+    # to make their accuracy comparisons meaningful.
+    if eval_batch is None:
+        eval_batch = lookup_batch(
+            1000,
+            torch.Generator().manual_seed(seed + 2)
+        )
+
+    # Dictionary containing the results of all three variants.
+    report = {}
+
+    # ---------------------------------------------------------
+    # 3. Train each looping configuration.
+    # ---------------------------------------------------------
+
+    for name, (layout, passes) in LOOP_VARIANTS.items():
+
+        # Reset the global random seed before model initialization.
+        torch.manual_seed(seed)
+
+        # Calculate the compute required for one training step
+        # of this particular architecture.
+        compute_per_step = training_compute(
+            layout,
+            passes,
+            1,
+            tokens_per_step
+        )
+
+        # Determine the number of steps available under the
+        # common compute budget using integer division.
+        steps = budget // compute_per_step
+
+        # Build the decoder with the current architecture.
+        model = LoopedDecoder(
+            VOCAB,
+            layout=layout,
+            passes=passes,
+            **model_args
+        )
+
+        # Train the model using a reproducible lookup-task generator.
+        train_lm(
+            model,
+            steps,
+            batch_size=batch_size,
+            generator=torch.Generator().manual_seed(seed + 1)
+        )
+
+        # Calculate the actual training compute consumed.
+        actual_compute = training_compute(
+            layout,
+            passes,
+            steps,
+            tokens_per_step
+        )
+
+        # -----------------------------------------------------
+        # 4. Evaluate the trained model.
+        # -----------------------------------------------------
+
+        accuracy = accuracy_by_hops(
+            model,
+            eval_batch,
+            passes=passes
+        )
+
+        # -----------------------------------------------------
+        # 5. Store the results.
+        # -----------------------------------------------------
+
+        report[name] = {
+            "layout": layout,
+            "passes": passes,
+            "steps": steps,
+            "compute": actual_compute,
+            "accuracy": accuracy,
+            "model": model
+        }
+
+    return report
+

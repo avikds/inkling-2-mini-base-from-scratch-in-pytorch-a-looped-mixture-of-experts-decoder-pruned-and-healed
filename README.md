@@ -27,6 +27,7 @@ python scaffold.py
 - [x] **5.** LoopedDecoder
 - [x] **6.** train_lm
 - [x] **7.** accuracy_by_hops
+- [x] **8.** compare_loops
 
 ---
 
