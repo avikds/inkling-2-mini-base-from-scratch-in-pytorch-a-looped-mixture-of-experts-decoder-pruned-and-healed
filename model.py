@@ -343,3 +343,172 @@ class CausalAttention(nn.Module):
         # Apply the final output projection.
         return self.out(combined)
 
+# Step 3 - Block
+def mix_sources(sources, scores):
+    """
+    Combine multiple source tensors using learned softmax weights.
+
+    Each source receives a weight determined by the corresponding
+    score. The weights are normalized to sum to 1.
+
+    Args:
+        sources (list[torch.Tensor]): List of n tensors, all having
+            the same shape.
+        scores (torch.Tensor): Tensor of shape (n,) containing the
+            learnable scores for each source.
+
+    Returns:
+        torch.Tensor: Weighted sum of all source tensors.
+
+    Raises:
+        ValueError: If the number of sources differs from the number
+            of scores, or if the inputs are empty or invalid.
+    """
+    # Ensure the number of sources matches the number of scores.
+    if len(sources) != scores.numel():
+        raise ValueError(
+            "The number of sources must match the number of scores."
+        )
+
+    if len(sources) == 0:
+        raise ValueError("At least one source is required.")
+
+    if scores.ndim != 1:
+        raise ValueError("scores must be a one-dimensional tensor.")
+
+    # All source tensors must have identical shapes.
+    source_shape = sources[0].shape
+
+    if any(source.shape != source_shape for source in sources):
+        raise ValueError("All source tensors must have the same shape.")
+
+    # Compute normalized source weights.
+    # The weights sum to 1 across all sources.
+    weights = F.softmax(scores, dim=0)
+
+    # Stack the source tensors along a new leading dimension.
+    # Shape: (n, ...).
+    stacked_sources = torch.stack(sources, dim=0)
+
+    # Reshape weights for broadcasting across all tensor dimensions.
+    # Shape: (n, 1, 1, ...).
+    weight_shape = (len(sources),) + (1,) * (stacked_sources.ndim - 1)
+
+    weights = weights.reshape(weight_shape)
+
+    # Compute the weighted sum across the source dimension.
+    return torch.sum(stacked_sources * weights, dim=0)
+
+
+class Block(nn.Module):
+    """
+    One decoder block with learned attention residual mixing.
+
+    The block constructs its input from a weighted combination of
+    earlier block outputs rather than using a single running sum.
+
+    Processing sequence:
+        1. Mix the source tensors using learned softmax scores.
+        2. Optionally add an external message.
+        3. Apply LayerNorm followed by causal attention.
+        4. Add the attention residual connection.
+        5. Apply LayerNorm followed by sparse MoE.
+        6. Add the MoE residual connection.
+
+    Input:
+        sources: List of tensors, each of shape (B, T, d).
+        extra: Optional tensor of shape (B, T, d).
+
+    Returns:
+        h: Output tensor of shape (B, T, d).
+        chosen: Selected expert indices of shape (B, T, top_k).
+    """
+
+    def __init__(
+        self,
+        d,
+        n_heads,
+        n_experts,
+        top_k,
+        d_hidden,
+        n_sources,
+        window=None
+    ):
+        """
+        Initialize the decoder block.
+
+        Args:
+            d (int): Model embedding dimension.
+            n_heads (int): Number of attention heads.
+            n_experts (int): Number of MoE experts.
+            top_k (int): Number of experts selected per token.
+            d_hidden (int): Hidden dimension of each expert.
+            n_sources (int): Number of earlier block outputs to mix.
+            window (int or None): Local attention window. None enables
+                global causal attention.
+        """
+        super().__init__()
+
+        if n_sources <= 0:
+            raise ValueError("n_sources must be positive.")
+
+        # Learnable scores used to mix the earlier block outputs.
+        # Initialized to zeros so that the initial mixing is uniform.
+        self.scores = nn.Parameter(torch.zeros(n_sources))
+
+        # First normalization layer, applied before attention.
+        self.norm1 = nn.LayerNorm(d)
+
+        # Causal multi-head self-attention.
+        self.attn = CausalAttention(d, n_heads, window)
+
+        # Second normalization layer, applied before the MoE.
+        self.norm2 = nn.LayerNorm(d)
+
+        # Sparse mixture-of-experts feed-forward layer.
+        self.moe = SparseMoE(d, n_experts, top_k, d_hidden)
+
+    def forward(self, sources, extra=None):
+        """
+        Execute the decoder block.
+
+        Args:
+            sources (list[torch.Tensor]): Earlier block outputs,
+                each with shape (B, T, d).
+
+            extra (torch.Tensor or None): Optional external message
+                of shape (B, T, d), added after source mixing.
+
+        Returns:
+            tuple:
+                h (torch.Tensor): Block output of shape (B, T, d).
+                chosen (torch.Tensor): Selected expert indices of
+                    shape (B, T, top_k).
+        """
+        # 1. Construct the block input by mixing earlier block outputs.
+        u = mix_sources(sources, self.scores)
+
+        # Add the optional external message.
+        # The looped decoder will use this to pass information
+        # from a previous iteration into the current iteration.
+        if extra is not None:
+            if extra.shape != u.shape:
+                raise ValueError(
+                    "extra must have the same shape as the mixed sources."
+                )
+
+            u = u + extra
+
+        # 2. Apply pre-normalized causal attention.
+        # Add the attention output through a residual connection.
+        x = u + self.attn(self.norm1(u))
+
+        # 3. Apply pre-normalized sparse mixture-of-experts.
+        # The MoE returns both its output and selected expert indices.
+        y, chosen = self.moe(self.norm2(x))
+
+        # 4. Add the MoE output through the second residual connection.
+        h = x + y
+
+        return h, chosen
+
